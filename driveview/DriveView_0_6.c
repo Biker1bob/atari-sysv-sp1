@@ -1,5 +1,5 @@
 /*
- * DriveView 0.6.2 - small X11 directory browser for Atari ASV.
+ * DriveView 0.6.3 - small X11 directory browser for Atari ASV.
  * ANSI C (C89), Xlib only. No additional graphical toolkit required.
  * Usage: driveview [directory]
  * Default: list mounted filesystems and detected unmounted USB disks.
@@ -9,6 +9,7 @@
  * Right-click an entry for its actions; desktop icons are reserved.
  * Static beveled toolbar and context menu; no additional toolkit.
  * Independent windows, shared single-file clipboard, and folder creation.
+ * One instance per X display; relaunch opens another Drives window.
  * No system filesystem may be unmounted. Never unplug a mounted disk.
  */
 
@@ -89,6 +90,8 @@ static Display *dpy;
 static GC gc;
 static XFontStruct *font;
 static Atom wm_delete;
+static Atom instance_atom, open_atom, uid_atom, cardinal_atom;
+static Window control_win = None;
 static unsigned long black, white, grey, selected, disabled_ink, bevel_dark;
 static char clipboard[PATH_LEN], clip_parent[PATH_LEN];
 static struct stat clip_identity, clip_parent_identity;
@@ -348,7 +351,7 @@ static void read_directory(void)
     if (err) {
         sprintf(V_notice, "Directory read: %.110s", strerror(err));
     }
-    XStoreName(dpy, V_win, "DriveView 0.6.2");
+    XStoreName(dpy, V_win, "DriveView 0.6.3");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -566,7 +569,7 @@ static void read_mounts(void)
     else if (skipped) sprintf(V_notice, "%d malformed mount entries skipped", skipped);
     else if (usb_status == 1) strcpy(V_notice, "USB discovery requires root");
     else if (usb_status < 0) strcpy(V_notice, "USB status unavailable");
-    XStoreName(dpy, V_win, "DriveView 0.6.2 - Drives");
+    XStoreName(dpy, V_win, "DriveView 0.6.3 - Drives");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -1564,7 +1567,7 @@ static int new_view(const char *dir, int drives)
     hints.width = V_width; hints.height = V_height;
     hints.min_width = 320; hints.min_height = 150;
     XSetStandardProperties(dpy, V_win,
-        drives ? "DriveView 0.6.2 - Drives" : "DriveView 0.6.2",
+        drives ? "DriveView 0.6.3 - Drives" : "DriveView 0.6.3",
         "DriveView", None, args, 1, &hints);
     XSetWMProtocols(dpy, V_win, &wm_delete, 1);
     XSelectInput(dpy, V_win, ExposureMask | StructureNotifyMask |
@@ -1583,11 +1586,115 @@ static void close_view(View *v)
     if (v->v_win != None) XDestroyWindow(dpy, v->v_win);
     free(v); active = NULL;
 }
+/* The X selection is a server-owned singleton lock. Its owner is an
+ * unmapped control window, not any particular browser window. Ownership
+ * vanishes when the client disconnects, even after an abnormal exit.
+ * A very short server grab makes lookup/claim/send atomic across launches.
+ * Requests can only open a Drives window; no file or mount commands. */
+static int claim_instance(int directory_arg)
+{
+    Window owner;
+    XEvent request;
+    Atom actual_type;
+    int actual_format, rc, same_uid;
+    unsigned long nitems, remaining, uid;
+    unsigned char *value;
+    instance_atom = XInternAtom(dpy, "_ATARI_ASV_DRIVEVIEW_INSTANCE", False);
+    open_atom = XInternAtom(dpy, "_ATARI_ASV_DRIVEVIEW_OPEN", False);
+    uid_atom = XInternAtom(dpy, "_ATARI_ASV_DRIVEVIEW_UID", False);
+    cardinal_atom = XInternAtom(dpy, "CARDINAL", False);
+    if (instance_atom == None || open_atom == None ||
+        uid_atom == None || cardinal_atom == None) return -1;
+    uid = (unsigned long)geteuid();
+    XGrabServer(dpy);
+    owner = XGetSelectionOwner(dpy, instance_atom);
+    if (owner != None) {
+        /* Do not silently route a root launch to a non-root process or
+         * vice versa. This property is a compatibility check, not an
+         * authentication mechanism for otherwise trusted X clients. */
+        value = NULL;
+        rc = XGetWindowProperty(dpy, owner, uid_atom, 0L, 1L, False,
+                 cardinal_atom, &actual_type, &actual_format,
+                 &nitems, &remaining, &value);
+        same_uid = rc == Success && actual_type == cardinal_atom &&
+                   actual_format == 32 && nitems == 1 &&
+                   remaining == 0 && value != NULL &&
+                   *((unsigned long *)value) == uid;
+        if (value) XFree(value);
+        if (!same_uid) {
+            XUngrabServer(dpy);
+            XFlush(dpy);
+            fprintf(stderr, "DriveView: already running under a different user or incompatible version. Close its windows first.\n");
+            return -1;
+        }
+        memset(&request, 0, sizeof(request));
+        request.xclient.type = ClientMessage;
+        request.xclient.display = dpy;
+        request.xclient.window = owner;
+        request.xclient.message_type = open_atom;
+        request.xclient.format = 32;
+        request.xclient.data.l[0] = 1;
+        rc = XSendEvent(dpy, owner, False, NoEventMask, &request);
+        XUngrabServer(dpy);
+        XSync(dpy, False);
+        if (!rc) {
+            fprintf(stderr, "DriveView: could not contact the running instance.\n");
+            return -1;
+        }
+        if (directory_arg)
+            fprintf(stderr, "DriveView: requested new Drives window in the running instance; directory argument ignored.\n");
+        else
+            fprintf(stderr, "DriveView: requested new window in the running instance.\n");
+        return 0;
+    }
+    control_win = XCreateSimpleWindow(dpy, RootWindow(dpy, DefaultScreen(dpy)),
+                         0, 0, 1, 1, 0, 0, 0);
+    XChangeProperty(dpy, control_win, uid_atom, cardinal_atom,
+                    32, PropModeReplace, (unsigned char *)&uid, 1);
+    XSetSelectionOwner(dpy, instance_atom, control_win, CurrentTime);
+    owner = XGetSelectionOwner(dpy, instance_atom);
+    XUngrabServer(dpy);
+    XFlush(dpy);
+    if (owner != control_win || control_win == None) {
+        fprintf(stderr, "DriveView: unable to claim single-instance lock.\n");
+        return -1;
+    }
+    return 1;
+}
+static int open_request(const XEvent *event)
+{
+    return event->type == ClientMessage &&
+           event->xclient.window == control_win &&
+           event->xclient.message_type == open_atom &&
+           event->xclient.format == 32 &&
+           event->xclient.data.l[0] == 1;
+}
+/* When the last window closes, atomically check for repeat launches
+ * already queued before releasing ownership. Never hold the server
+ * grab while reading directories or calling native mount tools. */
+static int pending_launches(void)
+{
+    XEvent event;
+    int n;
+    n = 0;
+    XGrabServer(dpy);
+    XSync(dpy, False);
+    if (XGetSelectionOwner(dpy, instance_atom) == control_win) {
+        while (XCheckTypedWindowEvent(dpy, control_win, ClientMessage, &event)) {
+            if (open_request(&event) && n < 32) ++n;
+        }
+        if (!n) XSetSelectionOwner(dpy, instance_atom, None, CurrentTime);
+    }
+    XUngrabServer(dpy);
+    XFlush(dpy);
+    return n;
+}
+
 int main(int argc, char **argv)
 {
     XEvent event;
     KeySym key;
-    int screen, x, y, i, done, barh, rel;
+    int screen, x, y, i, done, barh, rel, mode, n;
     char start[PATH_LEN];
     struct stat st;
     if (argc > 2) { fprintf(stderr, "Usage: %s [directory]\n", argv[0]); return 1; }
@@ -1596,6 +1703,8 @@ int main(int argc, char **argv)
     }
     dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr,"DriveView: cannot open X display. Check DISPLAY.\n"); return 1; }
+    mode = claim_instance(argc == 2);
+    if (mode <= 0) { XCloseDisplay(dpy); return mode < 0 ? 1 : 0; }
     screen = DefaultScreen(dpy);
     black = BlackPixel(dpy, screen); white = WhitePixel(dpy, screen);
     grey = color("gray85", white); selected = color("LightSteelBlue", grey);
@@ -1610,9 +1719,20 @@ int main(int argc, char **argv)
     }
     while (views != NULL) {
         XNextEvent(dpy, &event);
+        if (event.type == SelectionClear &&
+            event.xselectionclear.window == control_win &&
+            event.xselectionclear.selection == instance_atom) {
+            fprintf(stderr, "DriveView: lost single-instance lock; closing windows.\n");
+            break;
+        }
+        if (open_request(&event)) {
+            if (!new_view("/", 1))
+                fprintf(stderr, "DriveView: could not open requested window.\n");
+            XFlush(dpy);
+        }
         for (active = views; active != NULL; active = active->next)
             if (V_win == event.xany.window) break;
-        if (active == NULL) continue;
+        if (active == NULL) goto paint_views;
         done = 0;
         switch (event.type) {
         case Expose:
@@ -1746,12 +1866,22 @@ int main(int argc, char **argv)
             break;
         }
         if (done) close_view(active);
+paint_views:
+        if (views == NULL) {
+            n = pending_launches();
+            while (n-- > 0) {
+                if (!new_view("/", 1))
+                    fprintf(stderr, "DriveView: could not open requested window.\n");
+            }
+        }
         if (XPending(dpy) == 0) {
             for (active = views; active != NULL; active = active->next) {
                 if (V_dirty) { redraw(); V_dirty = 0; }
             }
         }
     }
+    while (views != NULL) close_view(views);
+    if (control_win != None) XDestroyWindow(dpy, control_win);
     XFreeFont(dpy, font);
     XFreeGC(dpy, gc);
     XCloseDisplay(dpy);
