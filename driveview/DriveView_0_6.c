@@ -1,5 +1,5 @@
 /*
- * DriveView 0.6.1 - small X11 directory browser for Atari ASV.
+ * DriveView 0.6.2 - small X11 directory browser for Atari ASV.
  * ANSI C (C89), Xlib only. No additional graphical toolkit required.
  * Usage: driveview [directory]
  * Default: list mounted filesystems and detected unmounted USB disks.
@@ -348,7 +348,7 @@ static void read_directory(void)
     if (err) {
         sprintf(V_notice, "Directory read: %.110s", strerror(err));
     }
-    XStoreName(dpy, V_win, "DriveView 0.6.1");
+    XStoreName(dpy, V_win, "DriveView 0.6.2");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -566,7 +566,7 @@ static void read_mounts(void)
     else if (skipped) sprintf(V_notice, "%d malformed mount entries skipped", skipped);
     else if (usb_status == 1) strcpy(V_notice, "USB discovery requires root");
     else if (usb_status < 0) strcpy(V_notice, "USB status unavailable");
-    XStoreName(dpy, V_win, "DriveView 0.6.1 - Drives");
+    XStoreName(dpy, V_win, "DriveView 0.6.2 - Drives");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -1510,6 +1510,14 @@ static void redraw(void)
     XFlush(dpy);
 }
 
+/* Clear only the selection, never the shared file clipboard. */
+static void clear_selection(void)
+{
+    V_chosen = -1;
+    V_last_click = -1;
+    V_rw_pending = -1;
+}
+
 static void select_row(int i, int reveal)
 {
     if (V_count == 0) return;
@@ -1556,7 +1564,7 @@ static int new_view(const char *dir, int drives)
     hints.width = V_width; hints.height = V_height;
     hints.min_width = 320; hints.min_height = 150;
     XSetStandardProperties(dpy, V_win,
-        drives ? "DriveView 0.6.1 - Drives" : "DriveView 0.6.1",
+        drives ? "DriveView 0.6.2 - Drives" : "DriveView 0.6.2",
         "DriveView", None, args, 1, &hints);
     XSetWMProtocols(dpy, V_win, &wm_delete, 1);
     XSelectInput(dpy, V_win, ExposureMask | StructureNotifyMask |
@@ -1654,11 +1662,13 @@ int main(int argc, char **argv)
                     y >= LIST_Y && y < LIST_Y + rows()*ROW_H) {
                     i = V_first + (y - LIST_Y)/ROW_H;
                     if (i >= 0 && i < V_count) select_row(i, 0);
-                    else V_chosen = -1;
+                    else clear_selection();
                     show_menu(x, y);
                     V_dirty = 1;
-                } else if (!V_drive_mode && y >= LIST_Y && y < V_height) {
-                    V_chosen = -1; show_menu(x,y); V_dirty = 1;
+                } else if (!V_drive_mode && y >= TOOL_H && y < V_height) {
+                    /* The path line and footer are always available as
+                     * directory background, even with a full file list. */
+                    clear_selection(); show_menu(x,y); V_dirty = 1;
                 }
                 break;
             }
@@ -1670,6 +1680,8 @@ int main(int argc, char **argv)
                     if (x >= 6 && x < 56) up_directory();
                     else if (x >= 63 && x < 143) refresh_view();
                     else if (x >= 150 && x < 220) show_drives();
+                } else if (y >= TOOL_H && y < LIST_Y) {
+                    clear_selection();
                 } else if (y >= LIST_Y && y < LIST_Y + rows()*ROW_H) {
                     if (x >= V_width - BAR_W) {
                         barh = rows()*ROW_H;
@@ -1682,6 +1694,11 @@ int main(int argc, char **argv)
                     } else {
                         i = V_first + (y - LIST_Y)/ROW_H;
                         if (i >= 0 && i < V_count) {
+                            if ((event.xbutton.state & ControlMask) && i == V_chosen) {
+                                clear_selection();
+                                V_dirty = 1;
+                                break;
+                            }
                             select_row(i, 0);
                             if (V_last_click == i &&
                                 event.xbutton.time - V_last_time <= 500) {
@@ -1691,8 +1708,10 @@ int main(int argc, char **argv)
                                 V_last_click = i;
                                 V_last_time = event.xbutton.time;
                             }
-                        }
+                        } else clear_selection();
                     }
+                } else if (y >= LIST_Y + rows()*ROW_H && y < V_height) {
+                    clear_selection();
                 }
             }
             V_dirty = 1;
@@ -1722,7 +1741,7 @@ int main(int argc, char **argv)
             else if (key == XK_Return) open_chosen();
             else if (key == XK_BackSpace) up_directory();
             else if (key == XK_F5) refresh_view();
-            else if (key == XK_Escape) done = 1;
+            else if (key == XK_Escape) clear_selection();
             V_dirty = 1;
             break;
         }
