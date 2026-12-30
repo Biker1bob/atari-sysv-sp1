@@ -1,5 +1,5 @@
 /*
- * DriveView 0.6.3 - small X11 directory browser for Atari ASV.
+ * DriveView 0.6.4 - small X11 directory browser for Atari ASV.
  * ANSI C (C89), Xlib only. No additional graphical toolkit required.
  * Usage: driveview [directory]
  * Default: list mounted filesystems and detected unmounted USB disks.
@@ -351,7 +351,7 @@ static void read_directory(void)
     if (err) {
         sprintf(V_notice, "Directory read: %.110s", strerror(err));
     }
-    XStoreName(dpy, V_win, "DriveView 0.6.3");
+    XStoreName(dpy, V_win, "DriveView 0.6.4");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -569,7 +569,7 @@ static void read_mounts(void)
     else if (skipped) sprintf(V_notice, "%d malformed mount entries skipped", skipped);
     else if (usb_status == 1) strcpy(V_notice, "USB discovery requires root");
     else if (usb_status < 0) strcpy(V_notice, "USB status unavailable");
-    XStoreName(dpy, V_win, "DriveView 0.6.3 - Drives");
+    XStoreName(dpy, V_win, "DriveView 0.6.4 - Drives");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -1064,6 +1064,7 @@ static void paste_request(void)
         active->prompt = PROMPT_REPLACE;
         active->prompt_time = input_time;
         active->prompt_painted = 0;
+        XSetInputFocus(dpy, V_win, RevertToParent, input_time);
     } else if (errno == ENOENT) {
         paste_file(active->pending,NULL);
     } else operation_error("Destination",errno);
@@ -1075,6 +1076,8 @@ static void folder_request(void)
     active->prompt = PROMPT_FOLDER;
     active->prompt_time = input_time;
     active->prompt_painted = 0;
+    /* The custom prompt is drawn into the browser window itself. */
+    XSetInputFocus(dpy, V_win, RevertToParent, input_time);
 }
 static void finish_prompt(int accept)
 {
@@ -1108,7 +1111,7 @@ static void prompt_geometry(int *x,int *y,int *w)
 }
 static void draw_prompt(void)
 {
-    int x,y,w,cw;
+    int x,y,w,cw,limit,cursor;
     const char *base;
     if (!active->prompt) return;
     prompt_geometry(&x,&y,&w);
@@ -1120,9 +1123,16 @@ static void draw_prompt(void)
         frame(x+10,y+29,w-20,26);
         base = active->input;
         cw = font->max_bounds.width; if (cw < 1) cw = 6;
-        if (strlen(base) > (size_t)((w-30)/cw))
-            base += strlen(base) - (size_t)((w-30)/cw);
+        /* Leave a character cell for a visible, non-blinking caret. */
+        limit = (w-30)/cw - 1;
+        if (limit < 1) limit = 1;
+        if (strlen(base) > (size_t)limit)
+            base += strlen(base) - (size_t)limit;
         label(x+15,y+47,w-30,base);
+        cursor = x+15 + XTextWidth(font, base, (int)strlen(base));
+        if (cursor > x+w-14) cursor = x+w-14;
+        ink(black);
+        line(cursor,y+33,cursor,y+51);
     } else {
         label(x+10,y+20,w-20,"File exists. Replace it?");
         base = strrchr(active->pending,'/');
@@ -1140,6 +1150,12 @@ static void prompt_click(int px,int py,unsigned int b)
     int x,y,w;
     if (b != Button1 || !active->prompt_painted) return;
     prompt_geometry(&x,&y,&w);
+    if (active->prompt == PROMPT_FOLDER &&
+        px >= x+10 && px < x+w-10 && py >= y+29 && py < y+55) {
+        /* Reacquire keyboard focus when the text box is clicked. */
+        XSetInputFocus(dpy, V_win, RevertToParent, input_time);
+        return;
+    }
     if (py < y+72 || py >= y+100) return;
     if (px >= x+10 && px < x+110) {
         if (input_time - active->prompt_time > 500) finish_prompt(1);
@@ -1538,6 +1554,7 @@ static int new_view(const char *dir, int drives)
 {
     View *saved, *v;
     XSizeHints hints;
+    XWMHints wm_hints;
     int screen, x, y;
     char *args[2];
     args[0] = "driveview"; args[1] = NULL;
@@ -1567,8 +1584,13 @@ static int new_view(const char *dir, int drives)
     hints.width = V_width; hints.height = V_height;
     hints.min_width = 320; hints.min_height = 150;
     XSetStandardProperties(dpy, V_win,
-        drives ? "DriveView 0.6.3 - Drives" : "DriveView 0.6.3",
+        drives ? "DriveView 0.6.4 - Drives" : "DriveView 0.6.4",
         "DriveView", None, args, 1, &hints);
+    /* Advertise the ICCCM passive input model (including to olvwm). */
+    memset(&wm_hints, 0, sizeof(wm_hints));
+    wm_hints.flags = InputHint;
+    wm_hints.input = True;
+    XSetWMHints(dpy, V_win, &wm_hints);
     XSetWMProtocols(dpy, V_win, &wm_delete, 1);
     XSelectInput(dpy, V_win, ExposureMask | StructureNotifyMask |
         ButtonPressMask | KeyPressMask | LeaveWindowMask | FocusChangeMask);
