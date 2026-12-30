@@ -1,5 +1,5 @@
 /*
- * DriveView 0.6.4 - small X11 directory browser for Atari ASV.
+ * DriveView 0.6.5 - small X11 directory browser for Atari ASV.
  * ANSI C (C89), Xlib only. No additional graphical toolkit required.
  * Usage: driveview [directory]
  * Default: list mounted filesystems and detected unmounted USB disks.
@@ -351,7 +351,7 @@ static void read_directory(void)
     if (err) {
         sprintf(V_notice, "Directory read: %.110s", strerror(err));
     }
-    XStoreName(dpy, V_win, "DriveView 0.6.4");
+    XStoreName(dpy, V_win, "DriveView 0.6.5");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -569,7 +569,7 @@ static void read_mounts(void)
     else if (skipped) sprintf(V_notice, "%d malformed mount entries skipped", skipped);
     else if (usb_status == 1) strcpy(V_notice, "USB discovery requires root");
     else if (usb_status < 0) strcpy(V_notice, "USB status unavailable");
-    XStoreName(dpy, V_win, "DriveView 0.6.4 - Drives");
+    XStoreName(dpy, V_win, "DriveView 0.6.5 - Drives");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -1584,7 +1584,7 @@ static int new_view(const char *dir, int drives)
     hints.width = V_width; hints.height = V_height;
     hints.min_width = 320; hints.min_height = 150;
     XSetStandardProperties(dpy, V_win,
-        drives ? "DriveView 0.6.4 - Drives" : "DriveView 0.6.4",
+        drives ? "DriveView 0.6.5 - Drives" : "DriveView 0.6.5",
         "DriveView", None, args, 1, &hints);
     /* Advertise the ICCCM passive input model (including to olvwm). */
     memset(&wm_hints, 0, sizeof(wm_hints));
@@ -1593,7 +1593,7 @@ static int new_view(const char *dir, int drives)
     XSetWMHints(dpy, V_win, &wm_hints);
     XSetWMProtocols(dpy, V_win, &wm_delete, 1);
     XSelectInput(dpy, V_win, ExposureMask | StructureNotifyMask |
-        ButtonPressMask | KeyPressMask | LeaveWindowMask | FocusChangeMask);
+        ButtonPressMask | KeyPressMask);
     v->next = views; views = v; V_dirty = 1;
     XMapWindow(dpy, V_win);
     active = saved;
@@ -1779,13 +1779,9 @@ int main(int argc, char **argv)
             done = 1;
             V_win = None;
             break;
-        case LeaveNotify:
-        case FocusOut:
-            if (V_menu_count) {
-                dismiss_menu();
-                V_dirty = 1;
-            }
-            break;
+        /* Implicit pointer grabs and WM focus changes can generate
+         * crossing/focus events between the two menu clicks. Do not
+         * dismiss on those events; menu_click consumes outside clicks. */
         case ButtonPress:
             input_time = event.xbutton.time;
             x = event.xbutton.x;
