@@ -1,5 +1,5 @@
 /*
- * DriveView 0.5.1 - small, read-only X11 directory browser for Atari ASV.
+ * DriveView 0.6 - small X11 directory browser for Atari ASV.
  * ANSI C (C89), Xlib only. No additional graphical toolkit required.
  * Usage: driveview [directory]
  * Default: list mounted filesystems and detected unmounted USB disks.
@@ -8,8 +8,8 @@
  * USB mount/unmount uses the native ASV pcfs tools and canonical /usbN.
  * Right-click an entry for its actions; desktop icons are reserved.
  * Static beveled toolbar and context menu; no additional toolkit.
- * The file browser itself is read-only; no system filesystem may be
- * unmounted by this application. Never unplug a mounted disk.
+ * Independent windows, shared single-file clipboard, and folder creation.
+ * No system filesystem may be unmounted. Never unplug a mounted disk.
  */
 
 #include <X11/Xlib.h>
@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
 
 #define TOOL_H 32
 #define LIST_Y 58
@@ -39,24 +40,86 @@ typedef struct {
     int usb_action;   /* 0 = none, 1 = ready/unmounted, 2 = mounted pcfs */
 } Entry;
 
+typedef struct {
+    int present;
+    int ready;
+    int capacity_known;
+    unsigned long mb;
+    int dev;
+    char signature[512];
+} UsbDisk;
+
+typedef struct View {
+    struct View *next;
+    struct stat dir_identity;
+    int dir_valid, prompt, prompt_painted;
+    Time prompt_time;
+    char directory[PATH_LEN], input[PATH_LEN], pending[PATH_LEN];
+    struct stat target_identity;
+    unsigned long clip_generation;
+    Window v_win;
+    int v_width;
+    int v_height;
+    int v_drive_mode;
+    int v_mount_count;
+    int v_mount_table_ok;
+    int v_rw_pending;
+    int v_first;
+    int v_chosen;
+    int v_last_click;
+    Time v_last_time;
+    Entry * v_entries;
+    int v_count;
+    char v_path[PATH_LEN];
+    char v_notice[160];
+    UsbDisk v_listed_usb[4];
+    int v_menu_count;
+    int v_menu_painted;
+    int v_menu_target;
+    int v_menu_x;
+    int v_menu_y;
+    int v_menu_w;
+    int v_menu_h;
+    int v_menu_items[8];
+    char v_confirm_label[32];
+    int v_dirty;
+} View;
+static View *views, *active;
 static Display *dpy;
-static Window win;
 static GC gc;
 static XFontStruct *font;
 static Atom wm_delete;
-static unsigned long black, white, grey, selected;
-static int width = 620, height = 405;
-static int drive_mode = 0;
-static int mount_count = 0;
-static int mount_table_ok = 0;
-static int rw_pending = -1;
-static unsigned long disabled_ink, bevel_dark;
-static int first = 0, chosen = -1, last_click = -1;
-static Time last_time = 0;
-static Entry *entries = NULL;
-static int count = 0;
-static char path[PATH_LEN];
-static char notice[160];
+static unsigned long black, white, grey, selected, disabled_ink, bevel_dark;
+static char clipboard[PATH_LEN], clip_parent[PATH_LEN];
+static struct stat clip_identity, clip_parent_identity;
+static unsigned long clip_generation;
+static Time input_time;
+#define V_win (active->v_win)
+#define V_width (active->v_width)
+#define V_height (active->v_height)
+#define V_drive_mode (active->v_drive_mode)
+#define V_mount_count (active->v_mount_count)
+#define V_mount_table_ok (active->v_mount_table_ok)
+#define V_rw_pending (active->v_rw_pending)
+#define V_first (active->v_first)
+#define V_chosen (active->v_chosen)
+#define V_last_click (active->v_last_click)
+#define V_last_time (active->v_last_time)
+#define V_entries (active->v_entries)
+#define V_count (active->v_count)
+#define V_path (active->v_path)
+#define V_notice (active->v_notice)
+#define V_listed_usb (active->v_listed_usb)
+#define V_menu_count (active->v_menu_count)
+#define V_menu_painted (active->v_menu_painted)
+#define V_menu_target (active->v_menu_target)
+#define V_menu_x (active->v_menu_x)
+#define V_menu_y (active->v_menu_y)
+#define V_menu_w (active->v_menu_w)
+#define V_menu_h (active->v_menu_h)
+#define V_menu_items (active->v_menu_items)
+#define V_confirm_label (active->v_confirm_label)
+#define V_dirty (active->v_dirty)
 
 static unsigned long color(const char *name, unsigned long fallback)
 {
@@ -76,18 +139,18 @@ static void fill(int x, int y, int w, int h, unsigned long pixel)
 {
     if (w <= 0 || h <= 0) return;
     ink(pixel);
-    XFillRectangle(dpy, win, gc, x, y, (unsigned int)w, (unsigned int)h);
+    XFillRectangle(dpy, V_win, gc, x, y, (unsigned int)w, (unsigned int)h);
 }
 
 static void line(int x1, int y1, int x2, int y2)
 {
-    XDrawLine(dpy, win, gc, x1, y1, x2, y2);
+    XDrawLine(dpy, V_win, gc, x1, y1, x2, y2);
 }
 
 static void frame(int x, int y, int w, int h)
 {
     if (w > 1 && h > 1)
-        XDrawRectangle(dpy, win, gc, x, y,
+        XDrawRectangle(dpy, V_win, gc, x, y,
                        (unsigned int)(w - 1), (unsigned int)(h - 1));
 }
 
@@ -112,7 +175,7 @@ static void label(int x, int y, int available, const char *s)
         buf[n-2] = '.';
         buf[n-1] = '.';
     }
-    XDrawString(dpy, win, gc, x, y, buf, n);
+    XDrawString(dpy, V_win, gc, x, y, buf, n);
 }
 
 /* Raised bevel: two light top/left edges and two darker bottom/right
@@ -142,14 +205,14 @@ static void button(int x, int w, const char *name)
 static int rows(void)
 {
     int n;
-    n = (height - LIST_Y - FOOT_H) / ROW_H;
+    n = (V_height - LIST_Y - FOOT_H) / ROW_H;
     return n > 0 ? n : 1;
 }
 
 static int max_first(void)
 {
     int n;
-    n = count - rows();
+    n = V_count - rows();
     return n > 0 ? n : 0;
 }
 
@@ -157,8 +220,8 @@ static void scroll_to(int n)
 {
     if (n < 0) n = 0;
     if (n > max_first()) n = max_first();
-    first = n;
-    last_click = -1;
+    V_first = n;
+    V_last_click = -1;
 }
 
 static void free_entries(Entry *list, int n)
@@ -181,7 +244,42 @@ static int compare_entries(const void *a, const void *b)
     return strcmp(ea->name, eb->name);
 }
 
-/* Use the current directory to avoid long path concatenation. */
+/* Paths belong to views. The process never retains a mounted cwd. */
+static int join_path(char *out, const char *base, const char *name)
+{
+    if (strlen(base) + strlen(name) + 2 > PATH_LEN) return 0;
+    strcpy(out, base);
+    if (strcmp(base, "/")) strcat(out, "/");
+    strcat(out, name);
+    return 1;
+}
+static int same_node(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+static int same_file(const struct stat *a, const struct stat *b)
+{
+    return same_node(a,b) && S_ISREG(b->st_mode) &&
+           a->st_size == b->st_size && a->st_mtime == b->st_mtime &&
+           a->st_ctime == b->st_ctime;
+}
+static int directory_ok(void)
+{
+    struct stat now;
+    return active->dir_valid &&
+        stat(active->directory, &now) == 0 && S_ISDIR(now.st_mode) &&
+        same_node(&active->dir_identity, &now);
+}
+static int canonical_dir(const char *name, char *out, struct stat *st)
+{
+    int ok, err;
+    if (chdir(name) != 0) return 0;
+    ok = getcwd(out, PATH_LEN) != NULL && stat(".", st) == 0;
+    err = errno;
+    if (chdir("/") != 0) return 0;
+    errno = err;
+    return ok;
+}
 static void read_directory(void)
 {
     DIR *dir;
@@ -190,17 +288,23 @@ static void read_directory(void)
     Entry *list, *grown;
     int n, cap, err;
     size_t len;
+    char full[PATH_LEN];
 
     list = NULL;
     n = 0;
     cap = 0;
     err = 0;
-    notice[0] = '\0';
-    drive_mode = 0;
-    rw_pending = -1;
-    if (getcwd(path, sizeof(path)) == NULL)
-        strcpy(path, "(current directory)");
-    dir = opendir(".");
+    V_notice[0] = '\0';
+    V_drive_mode = 0;
+    V_rw_pending = -1;
+    strcpy(V_path, active->directory);
+    if (!directory_ok()) {
+        free_entries(V_entries, V_count); V_entries = NULL; V_count = 0;
+        V_first = 0; V_chosen = V_last_click = -1;
+        strcpy(V_notice, "Directory changed or removed; return to Drives.");
+        return;
+    }
+    dir = opendir(active->directory);
     if (dir == NULL) {
         err = errno;
     } else {
@@ -228,23 +332,24 @@ static void read_directory(void)
             list[n].usb_id = -1;
             list[n].usb_action = 0;
             list[n].directory =
-                (stat(de->d_name, &st) == 0 && S_ISDIR(st.st_mode));
+                (join_path(full, active->directory, de->d_name) &&
+                 stat(full, &st) == 0 && S_ISDIR(st.st_mode));
             ++n;
         }
         closedir(dir);
     }
     if (n > 1) qsort(list, (size_t)n, sizeof(Entry), compare_entries);
-    free_entries(entries, count);
-    entries = list;
-    count = n;
-    first = 0;
-    chosen = -1;
-    last_click = -1;
+    free_entries(V_entries, V_count);
+    V_entries = list;
+    V_count = n;
+    V_first = 0;
+    V_chosen = -1;
+    V_last_click = -1;
     if (err) {
-        sprintf(notice, "Directory read: %.110s", strerror(err));
+        sprintf(V_notice, "Directory read: %.110s", strerror(err));
     }
-    XStoreName(dpy, win, "DriveView 0.5.1");
-    XSetIconName(dpy, win, "DriveView");
+    XStoreName(dpy, V_win, "DriveView 0.6");
+    XSetIconName(dpy, V_win, "DriveView");
 }
 
 
@@ -296,16 +401,7 @@ static int usb_unit(const char *device)
     return device[0] - '0';
 }
 
-typedef struct {
-    int present;
-    int ready;
-    int capacity_known;
-    unsigned long mb;
-    int dev;
-    char signature[512];
-} UsbDisk;
 
-static UsbDisk listed_usb[4];
 
 static int parse_usb(const char *record, UsbDisk *disk)
 {
@@ -371,12 +467,12 @@ static void read_mounts(void)
     mounted_usb = 0;
     usb_status = 0;
     list = NULL;
-    drive_mode = 1;
-    rw_pending = -1;
-    mount_table_ok = 0;
-    memset(listed_usb, 0, sizeof(listed_usb));
-    strcpy(path, "Drives - double-click to open; right-click for actions");
-    notice[0] = '\0';
+    V_drive_mode = 1;
+    V_rw_pending = -1;
+    V_mount_table_ok = 0;
+    memset(V_listed_usb, 0, sizeof(V_listed_usb));
+    strcpy(V_path, "Drives - double-click to open; right-click for actions");
+    V_notice[0] = '\0';
     fp = fopen("/etc/mnttab", "r");
     if (fp == NULL) {
         err = errno;
@@ -422,13 +518,13 @@ static void read_mounts(void)
         if (ferror(fp) && !err) err = EIO;
         fclose(fp);
     }
-    mount_count = n;
+    V_mount_count = n;
     /* Do not classify USB devices as unmounted if the mount table
      * could not be read completely. */
     if (!err && !skipped) {
         usb_status = query_usb(disk);
         if (usb_status == 0) {
-            memcpy(listed_usb, disk, sizeof(listed_usb));
+            memcpy(V_listed_usb, disk, sizeof(V_listed_usb));
             for (unit = 0; unit < 4; ++unit) {
                 if (!disk[unit].present || (mounted_usb & (1U << unit)))
                     continue;
@@ -459,19 +555,19 @@ static void read_mounts(void)
             }
         }
     }
-    mount_table_ok = !err && !skipped;
-    free_entries(entries, count);
-    entries = list;
-    count = n;
-    first = 0;
-    chosen = -1;
-    last_click = -1;
-    if (err) sprintf(notice, "Mount table: %.110s", strerror(err));
-    else if (skipped) sprintf(notice, "%d malformed mount entries skipped", skipped);
-    else if (usb_status == 1) strcpy(notice, "USB discovery requires root");
-    else if (usb_status < 0) strcpy(notice, "USB status unavailable");
-    XStoreName(dpy, win, "DriveView 0.5.1 - Drives");
-    XSetIconName(dpy, win, "DriveView");
+    V_mount_table_ok = !err && !skipped;
+    free_entries(V_entries, V_count);
+    V_entries = list;
+    V_count = n;
+    V_first = 0;
+    V_chosen = -1;
+    V_last_click = -1;
+    if (err) sprintf(V_notice, "Mount table: %.110s", strerror(err));
+    else if (skipped) sprintf(V_notice, "%d malformed mount entries skipped", skipped);
+    else if (usb_status == 1) strcpy(V_notice, "USB discovery requires root");
+    else if (usb_status < 0) strcpy(V_notice, "USB status unavailable");
+    XStoreName(dpy, V_win, "DriveView 0.6 - Drives");
+    XSetIconName(dpy, V_win, "DriveView");
 }
 
 static void initial_geometry(int screen, int *x, int *y);
@@ -479,17 +575,17 @@ static void initial_geometry(int screen, int *x, int *y);
 static void fit_drive_window(void)
 {
     int x, y, old_width, old_height, new_width, new_height;
-    old_width = width;
-    old_height = height;
+    old_width = V_width;
+    old_height = V_height;
     initial_geometry(DefaultScreen(dpy), &x, &y);
-    new_width = width;
-    new_height = height;
+    new_width = V_width;
+    new_height = V_height;
     /* Keep the current position. The WM handles screen-edge placement.
      * ConfigureNotify supplies the actual size accepted by the WM. */
-    width = old_width;
-    height = old_height;
+    V_width = old_width;
+    V_height = old_height;
     if (new_width != old_width || new_height != old_height)
-        XResizeWindow(dpy, win, (unsigned int)new_width,
+        XResizeWindow(dpy, V_win, (unsigned int)new_width,
                       (unsigned int)new_height);
 }
 
@@ -501,47 +597,75 @@ static void show_drives(void)
 
 static void refresh_view(void)
 {
-    if (drive_mode) show_drives();
+    if (V_drive_mode) show_drives();
     else read_directory();
 }
 
+static int usb_mount_state(int unit, int *rw);
+static int usb_path_ok(const char *p, int writing);
+static int resolve_directory(const char *name, char *out, struct stat *st)
+{
+    char full[PATH_LEN];
+    if (name[0] == '/') {
+        if (strlen(name) >= PATH_LEN) return 0;
+        strcpy(full, name);
+    } else {
+        if (!directory_ok() || !join_path(full, active->directory, name)) return 0;
+    }
+    if (!usb_path_ok(full, 0)) return 0;
+    if (!canonical_dir(full, out, st)) return 0;
+    return usb_path_ok(out, 0);
+}
 static void open_directory(const char *name)
 {
-    if (chdir(name) != 0) {
-        sprintf(notice, "Cannot open: %.110s", strerror(errno));
+    char full[PATH_LEN];
+    struct stat st;
+    if (!resolve_directory(name, full, &st)) {
+        strcpy(V_notice, "Cannot open directory; check drive and Refresh.");
         return;
     }
+    strcpy(active->directory, full);
+    active->dir_identity = st;
+    active->dir_valid = 1;
     read_directory();
 }
-
 static void up_directory(void)
 {
-    if (drive_mode) read_directory();
-    else if (!strcmp(path, "/")) show_drives();
+    if (V_drive_mode) open_directory("/");
+    else if (!strcmp(V_path, "/")) show_drives();
     else open_directory("..");
 }
-
+static int new_view(const char *dir, int drives);
+static void open_new(void)
+{
+    char full[PATH_LEN];
+    struct stat st;
+    if (V_chosen < 0 || V_chosen >= V_count || !V_entries[V_chosen].directory) return;
+    if (!resolve_directory(V_entries[V_chosen].name, full, &st) ||
+        !new_view(full, 0))
+        strcpy(V_notice, "Cannot open new window.");
+}
 static void open_chosen(void)
 {
-    if (chosen < 0 || chosen >= count) return;
-    if (entries[chosen].directory) {
-        open_directory(entries[chosen].name);
-    } else if (drive_mode) {
-        strcpy(notice, "Right-click this USB disk to mount it.");
+    if (V_chosen < 0 || V_chosen >= V_count) return;
+    if (V_entries[V_chosen].directory) {
+        open_directory(V_entries[V_chosen].name);
+    } else if (V_drive_mode) {
+        strcpy(V_notice, "Right-click this USB disk to mount it.");
     } else {
-        strcpy(notice, "File selected (opening files is not yet supported).");
+        strcpy(V_notice, "File selected (opening files is not yet supported).");
     }
 }
 
-/* Only these two operations are privileged. No filenames, user input,
+/* Only these two operations invoke privileged mount tools. No filenames, user input,
  * arbitrary mount points or shell options are passed to the shell. */
 static int can_usb_action(int kind)
 {
-    return drive_mode && mount_table_ok && geteuid() == 0 &&
-           chosen >= 0 && chosen < count &&
-           entries[chosen].usb_id >= 0 &&
-           entries[chosen].usb_id <= 3 &&
-           entries[chosen].usb_action == kind;
+    return V_drive_mode && V_mount_table_ok && geteuid() == 0 &&
+           V_chosen >= 0 && V_chosen < V_count &&
+           V_entries[V_chosen].usb_id >= 0 &&
+           V_entries[V_chosen].usb_id <= 3 &&
+           V_entries[V_chosen].usb_action == kind;
 }
 
 /* Re-read ALL mounted filesystems before acting. Return 0 for an unused
@@ -608,21 +732,21 @@ static int prepare_mountpoint(const char *point)
     int err, empty;
     if (lstat(point, &st) != 0) {
         if (errno != ENOENT || mkdir(point, 0755) != 0) {
-            sprintf(notice, "Mount point: %.100s", strerror(errno));
+            sprintf(V_notice, "Mount point: %.100s", strerror(errno));
             return 0;
         }
         if (lstat(point, &st) != 0) {
-            sprintf(notice, "Mount point: %.100s", strerror(errno));
+            sprintf(V_notice, "Mount point: %.100s", strerror(errno));
             return 0;
         }
     }
     if (!S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022)) {
-        strcpy(notice, "Unsafe mount point: need a root-owned directory.");
+        strcpy(V_notice, "Unsafe mount point: need a root-owned directory.");
         return 0;
     }
     dir = opendir(point);
     if (dir == NULL) {
-        sprintf(notice, "Mount point: %.100s", strerror(errno));
+        sprintf(V_notice, "Mount point: %.100s", strerror(errno));
         return 0;
     }
     empty = 1;
@@ -637,7 +761,7 @@ static int prepare_mountpoint(const char *point)
     err = errno;
     if (closedir(dir) != 0 && !err) err = errno;
     if (err || !empty) {
-        strcpy(notice, "Mount point is not empty or cannot be read.");
+        strcpy(V_notice, "Mount point is not empty or cannot be read.");
         return 0;
     }
     return 1;
@@ -697,47 +821,58 @@ static void usb_change(int unmount, int rw)
     char point[16], device[32], command[160], message[112];
     const char *program;
     int unit, state, actual_rw, ok;
+    View *v;
+    size_t plen;
     if (!can_usb_action(unmount ? 2 : 1)) {
-        strcpy(notice, "Select an eligible USB disk first (root only).");
-        rw_pending = -1;
+        strcpy(V_notice, "Select an eligible USB disk first (root only).");
+        V_rw_pending = -1;
         return;
     }
-    unit = entries[chosen].usb_id;
-    rw_pending = -1;
+    unit = V_entries[V_chosen].usb_id;
+    V_rw_pending = -1;
     sprintf(point, "/usb%d", unit);
     sprintf(device, "/dev/dsk/usb%d", unit);
     program = mount_program(unmount);
     if (program == NULL) {
-        strcpy(notice, "Cannot find the native ASV mount/umount utility.");
+        strcpy(V_notice, "Cannot find the native ASV mount/umount utility.");
         return;
     }
     state = usb_mount_state(unit, &actual_rw);
     if (state != (unmount ? 1 : 0)) {
-        strcpy(notice, "Mount state changed or conflicts; Refresh first.");
+        strcpy(V_notice, "Mount state changed or conflicts; Refresh first.");
         return;
     }
     if (!unmount) {
         if (lstat(device, &st) != 0 || !S_ISBLK(st.st_mode)) {
-            strcpy(notice, "USB block device is unavailable.");
+            strcpy(V_notice, "USB block device is unavailable.");
             return;
         }
         if (!prepare_mountpoint(point)) return;
         if (query_usb(current) != 0 || !current[unit].present ||
             !current[unit].ready ||
-            strcmp(current[unit].signature, listed_usb[unit].signature)) {
-            strcpy(notice, "USB device changed or is not ready; Refresh first.");
+            strcmp(current[unit].signature, V_listed_usb[unit].signature)) {
+            strcpy(V_notice, "USB device changed or is not ready; Refresh first.");
             return;
         }
     } else {
+        plen = strlen(point);
+        for (v = views; v != NULL; v = v->next) {
+            if (!v->v_drive_mode &&
+                !strncmp(v->directory, point, plen) &&
+                (v->directory[plen] == '/' || v->directory[plen] == '\0')) {
+                strcpy(V_notice, "Close other DriveView windows on this USB before unmounting.");
+                return;
+            }
+        }
         /* Don't keep a mount busy through our own working directory. */
         if (chdir("/") != 0) {
-            strcpy(notice, "Cannot leave current directory; unmount cancelled.");
+            strcpy(V_notice, "Cannot leave current directory; unmount cancelled.");
             return;
         }
     }
     /* Check once more after preparation, before requesting a mount change. */
     if (usb_mount_state(unit, &actual_rw) != (unmount ? 1 : 0)) {
-        strcpy(notice, "Mount state changed; Refresh before retrying.");
+        strcpy(V_notice, "Mount state changed; Refresh before retrying.");
         return;
     }
     if (unmount)
@@ -745,7 +880,7 @@ static void usb_change(int unmount, int rw)
     else
         sprintf(command, "%s -F pcfs %s %s %s 2>&1", program,
                 rw ? "-o rw" : "-r", device, point);
-    sprintf(notice, "%s %s - please wait...", unmount ? "Unmounting" :
+    sprintf(V_notice, "%s %s - please wait...", unmount ? "Unmounting" :
             "Mounting", device);
     redraw();
     ok = run_mount_command(command, message);
@@ -753,30 +888,285 @@ static void usb_change(int unmount, int rw)
     if (!ok || state != (unmount ? 0 : 1)) {
         show_drives();
         if (*message)
-            sprintf(notice, "%s: %.110s", unmount ? "Unmount" : "Mount", message);
+            sprintf(V_notice, "%s: %.110s", unmount ? "Unmount" : "Mount", message);
         else
-            strcpy(notice, ok ? "Could not verify mount state; Refresh." :
+            strcpy(V_notice, ok ? "Could not verify mount state; Refresh." :
                    "Operation failed; check drive and mount state.");
         return;
     }
     if (unmount) {
+        plen = strlen(point);
+        if (!strncmp(clipboard, point, plen) && clipboard[plen] == '/') {
+            clipboard[0] = '\0';
+            ++clip_generation;
+        }
         show_drives();
-        sprintf(notice, "%s unmounted.", point);
+        sprintf(V_notice, "%s unmounted.", point);
     } else if (actual_rw != rw) {
         show_drives();
-        strcpy(notice, "Mounted, but access mode differs; check mount state.");
+        strcpy(V_notice, "Mounted, but access mode differs; check mount state.");
     } else {
-        /* Open only a verified canonical mount. The browser does not write. */
+        /* Open only a verified canonical mount. */
         open_directory(point);
-        if (!drive_mode && !notice[0])
-            sprintf(notice, "%s mounted %s.", point,
+        if (!V_drive_mode && !V_notice[0])
+            sprintf(V_notice, "%s mounted %s.", point,
                     actual_rw == 1 ? "read/write" :
                     actual_rw == 0 ? "read-only" : "(mode unknown)");
-        if (drive_mode) {
+        if (V_drive_mode) {
             show_drives();
-            strcpy(notice, "Mounted, but directory could not be opened.");
+            strcpy(V_notice, "Mounted, but directory could not be opened.");
         }
     }
+}
+
+/* File operations are deliberately restricted to ordinary files and a
+ * single directory name. No shell execution, symlink copying or recursion. */
+static int usb_path_ok(const char *p, int writing)
+{
+    int unit, rw;
+    if (strncmp(p, "/usb", 4) || p[4] < '0' || p[4] > '3' ||
+        (p[5] != '/' && p[5] != '\0')) return 1;
+    unit = p[4] - '0';
+    return usb_mount_state(unit, &rw) == 1 && (!writing || rw == 1);
+}
+static int source_ok(void)
+{
+    struct stat p, f;
+    return clipboard[0] && usb_path_ok(clipboard,0) &&
+        stat(clip_parent,&p) == 0 && same_node(&clip_parent_identity,&p) &&
+        lstat(clipboard,&f) == 0 && same_file(&clip_identity,&f);
+}
+static int destination_ok(void)
+{
+    if (V_drive_mode || !directory_ok()) {
+        strcpy(V_notice,"Directory changed; return to Drives."); return 0;
+    }
+    if (!usb_path_ok(active->directory,1)) {
+        strcpy(V_notice,"USB must be mounted read/write."); return 0;
+    }
+    return 1;
+}
+static void copy_selected(void)
+{
+    char full[PATH_LEN];
+    struct stat st;
+    if (V_drive_mode || V_chosen < 0 || V_chosen >= V_count ||
+        !directory_ok() ||
+        !join_path(full,active->directory,V_entries[V_chosen].name) ||
+        !usb_path_ok(full,0) || lstat(full,&st) != 0 || !S_ISREG(st.st_mode)) {
+        strcpy(V_notice,"Select a regular file to copy (not a link or directory).");
+        return;
+    }
+    strcpy(clipboard,full);
+    strcpy(clip_parent,active->directory);
+    clip_parent_identity = active->dir_identity;
+    clip_identity = st;
+    ++clip_generation;
+    sprintf(V_notice,"Copied to clipboard: %.110s",V_entries[V_chosen].name);
+}
+static void operation_error(const char *op, int err)
+{
+    sprintf(V_notice,"%s: %.110s",op,strerror(err));
+}
+/* Unlink only a file we actually created, never an existing destination. */
+static void remove_ours(const char *p, const struct stat *original)
+{
+    struct stat st;
+    if (lstat(p,&st) == 0 && same_node(original,&st)) (void)unlink(p);
+}
+static void paste_file(const char *target, const struct stat *replace)
+{
+    int in, out, err, n, written, k, tries, made, known;
+    struct stat st, created;
+    char temp[PATH_LEN], name[20], buf[8192];
+    static unsigned long serial;
+    in = out = -1; err = made = known = 0;
+    if (!destination_ok()) return;
+    if (!source_ok()) { strcpy(V_notice,"Source changed or disappeared; Copy again."); return; }
+    if (replace && same_node(replace,&clip_identity)) {
+        strcpy(V_notice,"Cannot copy a file onto itself."); return;
+    }
+    in = open(clipboard,O_RDONLY);
+    if (in < 0) { operation_error("Open source",errno); return; }
+    if (fstat(in,&st) != 0 || !same_file(&clip_identity,&st)) {
+        close(in); strcpy(V_notice,"Source changed; Copy again."); return;
+    }
+    /* New files use O_EXCL. Overwrites stage a complete file on the
+     * destination filesystem, then rename; never truncate the old file. */
+    if (replace) {
+        for (tries = 0; tries < 100; ++tries) {
+            sprintf(name,"DV%06lX.TMP",(unsigned long)((getpid()+ ++serial)&0xffffffUL));
+            if (!join_path(temp,active->directory,name)) { err = ENAMETOOLONG; break; }
+            out = open(temp,O_WRONLY|O_CREAT|O_EXCL,0666);
+            if (out >= 0 || errno != EEXIST) break;
+        }
+    } else {
+        strcpy(temp,target);
+        out = open(temp,O_WRONLY|O_CREAT|O_EXCL,0666);
+    }
+    if (out < 0) { if (!err) err = errno; close(in); operation_error("Create",err); return; }
+    made = 1;
+    if (fstat(out,&created) != 0) err = errno;
+    else known = 1;
+    strcpy(V_notice,"Copying file - please wait...");
+    redraw();
+    while (!err) {
+        n = (int)read(in,buf,sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { err = errno; break; }
+        if (!n) break;
+        written = 0;
+        while (written < n) {
+            k = (int)write(out,buf+written,(size_t)(n-written));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) { err = k < 0 ? errno : EIO; break; }
+            written += k;
+        }
+    }
+    if (!err && (fstat(in,&st) != 0 || !same_file(&clip_identity,&st))) err = EIO;
+    if (close(in) != 0 && !err) err = errno;
+    if (close(out) != 0 && !err) err = errno;
+    if (!err && (!directory_ok() || !usb_path_ok(active->directory,1) || !source_ok())) err = EIO;
+    if (!err && replace) {
+        if (lstat(target,&st) != 0 || !same_file(replace,&st)) err = EEXIST;
+        else if (rename(temp,target) != 0) err = errno;
+        else made = 0;
+    }
+    if (err) {
+        if (made && known && directory_ok()) remove_ours(temp,&created);
+        operation_error("Copy failed",err);
+        return;
+    }
+    read_directory();
+    strcpy(V_notice,"File copied successfully.");
+}
+#define PROMPT_FOLDER 1
+#define PROMPT_REPLACE 2
+static void paste_request(void)
+{
+    const char *base;
+    struct stat st;
+    if (!destination_ok()) return;
+    if (!source_ok()) { strcpy(V_notice,"Copy a file first, or Copy again if it changed."); return; }
+    base = strrchr(clipboard,'/');
+    if (!base || !join_path(active->pending,active->directory,base+1)) {
+        strcpy(V_notice,"Destination path too long."); return;
+    }
+    if (lstat(active->pending,&st) == 0) {
+        if (!S_ISREG(st.st_mode) || same_node(&st,&clip_identity)) {
+            strcpy(V_notice,"Cannot overwrite a directory, link or the source itself."); return;
+        }
+        active->target_identity = st;
+        active->clip_generation = clip_generation;
+        active->prompt = PROMPT_REPLACE;
+        active->prompt_time = input_time;
+        active->prompt_painted = 0;
+    } else if (errno == ENOENT) {
+        paste_file(active->pending,NULL);
+    } else operation_error("Destination",errno);
+}
+static void folder_request(void)
+{
+    if (!destination_ok()) return;
+    active->input[0] = '\0';
+    active->prompt = PROMPT_FOLDER;
+    active->prompt_time = input_time;
+    active->prompt_painted = 0;
+}
+static void finish_prompt(int accept)
+{
+    int kind;
+    char full[PATH_LEN], *p;
+    kind = active->prompt;
+    active->prompt = active->prompt_painted = 0;
+    if (!accept) { strcpy(V_notice,"Cancelled."); return; }
+    if (!destination_ok()) return;
+    if (kind == PROMPT_REPLACE) {
+        if (active->clip_generation != clip_generation) {
+            strcpy(V_notice,"Clipboard changed; choose Paste again."); return;
+        }
+        paste_file(active->pending,&active->target_identity);
+    } else if (kind == PROMPT_FOLDER) {
+        p = active->input;
+        if (!*p || !strcmp(p,".") || !strcmp(p,"..") || strchr(p,'/') ||
+            !join_path(full,active->directory,p)) {
+            strcpy(V_notice,"Enter one valid folder name."); return;
+        }
+        if (mkdir(full,0777) != 0) { operation_error("New Folder",errno); return; }
+        read_directory();
+        strcpy(V_notice,"Folder created.");
+    }
+}
+static void prompt_geometry(int *x,int *y,int *w)
+{
+    *w = V_width - 20;
+    if (*w > 480) *w = 480;
+    *x = (V_width-*w)/2; *y = (V_height-112)/2;
+}
+static void draw_prompt(void)
+{
+    int x,y,w,cw;
+    const char *base;
+    if (!active->prompt) return;
+    prompt_geometry(&x,&y,&w);
+    fill(x,y,w,112,grey); raised_border(x,y,w,112);
+    ink(black);
+    if (active->prompt == PROMPT_FOLDER) {
+        label(x+10,y+20,w-20,"New Folder: enter folder name");
+        fill(x+10,y+29,w-20,26,white); ink(black);
+        frame(x+10,y+29,w-20,26);
+        base = active->input;
+        cw = font->max_bounds.width; if (cw < 1) cw = 6;
+        if (strlen(base) > (size_t)((w-30)/cw))
+            base += strlen(base) - (size_t)((w-30)/cw);
+        label(x+15,y+47,w-30,base);
+    } else {
+        label(x+10,y+20,w-20,"File exists. Replace it?");
+        base = strrchr(active->pending,'/');
+        label(x+10,y+45,w-20,base ? base+1 : active->pending);
+    }
+    raised_border(x+10,y+72,100,28);
+    raised_border(x+w-110,y+72,100,28);
+    ink(black);
+    label(x+20,y+91,80,active->prompt == PROMPT_FOLDER ? "Create" : "Replace");
+    label(x+w-100,y+91,80,"Cancel");
+    active->prompt_painted = 1;
+}
+static void prompt_click(int px,int py,unsigned int b)
+{
+    int x,y,w;
+    if (b != Button1 || !active->prompt_painted) return;
+    prompt_geometry(&x,&y,&w);
+    if (py < y+72 || py >= y+100) return;
+    if (px >= x+10 && px < x+110) {
+        if (input_time - active->prompt_time > 500) finish_prompt(1);
+    }
+    else if (px >= x+w-110 && px < x+w-10) finish_prompt(0);
+}
+static void prompt_key(XKeyEvent *event)
+{
+    KeySym key;
+    char chars[16];
+    int n,i;
+    size_t len;
+    n = XLookupString(event,chars,sizeof(chars),&key,NULL);
+    if (key == XK_Escape) { finish_prompt(0); return; }
+    if (!active->prompt_painted) return;
+    if (active->prompt == PROMPT_REPLACE) {
+        if (key == XK_y || key == XK_Y) finish_prompt(1);
+        else if (key == XK_n || key == XK_N || key == XK_Return) finish_prompt(0);
+        return;
+    }
+    if (key == XK_Return) { finish_prompt(1); return; }
+    len = strlen(active->input);
+    if (key == XK_BackSpace || key == XK_Delete) {
+        if (len) active->input[len-1] = '\0';
+        return;
+    }
+    for (i=0; i<n && len < sizeof(active->input)-1; ++i)
+        if ((unsigned char)chars[i] >= 32 && (unsigned char)chars[i] < 127)
+            active->input[len++] = chars[i];
+    active->input[len] = '\0';
 }
 
 /* An in-window context menu, drawn with the same lightweight Xlib
@@ -785,23 +1175,24 @@ static void usb_change(int unmount, int rw)
 #define MENU_PAD 3
 enum {
     MENU_OPEN = 1, MENU_RO, MENU_RW, MENU_UNMOUNT,
-    MENU_DESKTOP, MENU_MOUNT_DESKTOP, MENU_CONFIRM_RW, MENU_CANCEL
+    MENU_DESKTOP, MENU_MOUNT_DESKTOP, MENU_CONFIRM_RW, MENU_CANCEL,
+    MENU_NEW_WINDOW, MENU_COPY, MENU_PASTE, MENU_FOLDER
 };
-static int menu_count = 0, menu_painted = 0, menu_target = -1;
-static int menu_x, menu_y, menu_w, menu_h;
-static int menu_items[3];
-static char confirm_label[32];
 
 static const char *menu_label(int action)
 {
     switch (action) {
     case MENU_OPEN: return "Open";
+    case MENU_NEW_WINDOW: return "Open in New Window";
+    case MENU_COPY: return "Copy";
+    case MENU_PASTE: return "Paste Here";
+    case MENU_FOLDER: return "New Folder";
     case MENU_RO: return "Mount read-only";
     case MENU_RW: return "Mount read/write";
     case MENU_UNMOUNT: return "Unmount";
     case MENU_DESKTOP: return "Show on desktop";
     case MENU_MOUNT_DESKTOP: return "Mount and show on desktop";
-    case MENU_CONFIRM_RW: return confirm_label;
+    case MENU_CONFIRM_RW: return V_confirm_label;
     case MENU_CANCEL: return "Cancel";
     }
     return "";
@@ -809,16 +1200,20 @@ static const char *menu_label(int action)
 
 static int menu_enabled(int action)
 {
-    if (chosen < 0 || chosen >= count || chosen != menu_target)
+    if (action == MENU_PASTE) return !V_drive_mode && clipboard[0] != '\0';
+    if (action == MENU_FOLDER) return !V_drive_mode;
+    if (V_chosen < 0 || V_chosen >= V_count || V_chosen != V_menu_target)
         return 0;
     switch (action) {
-    case MENU_OPEN: return entries[chosen].directory;
+    case MENU_OPEN:
+    case MENU_NEW_WINDOW: return V_entries[V_chosen].directory;
+    case MENU_COPY: return !V_drive_mode && !V_entries[V_chosen].directory;
     case MENU_RO:
     case MENU_RW: return can_usb_action(1);
     case MENU_UNMOUNT: return can_usb_action(2);
     case MENU_CONFIRM_RW:
-        return can_usb_action(1) && rw_pending >= 0 &&
-               entries[chosen].usb_id == rw_pending;
+        return can_usb_action(1) && V_rw_pending >= 0 &&
+               V_entries[V_chosen].usb_id == V_rw_pending;
     case MENU_CANCEL: return 1;
     /* Reserved future desktop integration; not implemented. */
     default: return 0;
@@ -827,100 +1222,109 @@ static int menu_enabled(int action)
 
 static void dismiss_menu(void)
 {
-    menu_count = 0;
-    menu_painted = 0;
-    menu_target = -1;
-    last_click = -1;
-    if (rw_pending >= 0) notice[0] = '\0';
-    rw_pending = -1;
+    V_menu_count = 0;
+    V_menu_painted = 0;
+    V_menu_target = -1;
+    V_last_click = -1;
+    if (V_rw_pending >= 0) V_notice[0] = '\0';
+    V_rw_pending = -1;
 }
 
 static void show_menu(int x, int y)
 {
     int i, w, cw;
     dismiss_menu();
-    if (chosen < 0 || chosen >= count) return;
-    menu_target = chosen;
-    if (drive_mode && entries[chosen].usb_id >= 0 &&
-        !entries[chosen].directory) {
-        menu_items[menu_count++] = MENU_RO;
-        menu_items[menu_count++] = MENU_RW;
-        menu_items[menu_count++] = MENU_MOUNT_DESKTOP;
-    } else {
-        menu_items[menu_count++] = MENU_OPEN;
-        if (drive_mode) {
-            if (entries[chosen].usb_action == 2)
-                menu_items[menu_count++] = MENU_UNMOUNT;
-            menu_items[menu_count++] = MENU_DESKTOP;
+    V_menu_target = V_chosen;
+    if (V_drive_mode) {
+        if (V_chosen < 0 || V_chosen >= V_count) return;
+        if (V_entries[V_chosen].usb_id >= 0 && !V_entries[V_chosen].directory) {
+            V_menu_items[V_menu_count++] = MENU_RO;
+            V_menu_items[V_menu_count++] = MENU_RW;
+            V_menu_items[V_menu_count++] = MENU_MOUNT_DESKTOP;
+        } else {
+            V_menu_items[V_menu_count++] = MENU_OPEN;
+            V_menu_items[V_menu_count++] = MENU_NEW_WINDOW;
+            if (V_entries[V_chosen].usb_action == 2)
+                V_menu_items[V_menu_count++] = MENU_UNMOUNT;
+            V_menu_items[V_menu_count++] = MENU_DESKTOP;
         }
+    } else {
+        if (V_chosen >= 0 && V_chosen < V_count) {
+            if (V_entries[V_chosen].directory) {
+                V_menu_items[V_menu_count++] = MENU_OPEN;
+                V_menu_items[V_menu_count++] = MENU_NEW_WINDOW;
+            } else V_menu_items[V_menu_count++] = MENU_COPY;
+        }
+        V_menu_items[V_menu_count++] = MENU_PASTE;
+        V_menu_items[V_menu_count++] = MENU_FOLDER;
     }
     cw = font->max_bounds.width;
     if (cw < 1) cw = 6;
-    menu_w = 130;
-    for (i = 0; i < menu_count; ++i) {
-        w = (int)strlen(menu_label(menu_items[i])) * cw + 24;
-        if (w > menu_w) menu_w = w;
+    V_menu_w = 130;
+    for (i = 0; i < V_menu_count; ++i) {
+        w = (int)strlen(menu_label(V_menu_items[i])) * cw + 24;
+        if (w > V_menu_w) V_menu_w = w;
     }
-    menu_h = 2 * MENU_PAD + menu_count * MENU_ROW_H;
-    if (width < menu_w) menu_w = width;
-    if (height < menu_h || menu_w < 30) {
+    V_menu_h = 2 * MENU_PAD + V_menu_count * MENU_ROW_H;
+    if (V_width < V_menu_w) V_menu_w = V_width;
+    if (V_height < V_menu_h || V_menu_w < 30) {
         dismiss_menu();
         return;
     }
     /* Keep every menu item inside the client window, even on the last row. */
-    menu_x = x;
-    menu_y = y;
-    if (menu_x + menu_w > width) menu_x = width - menu_w;
-    if (menu_y + menu_h > height) menu_y = height - menu_h;
-    if (menu_x < 0) menu_x = 0;
-    if (menu_y < 0) menu_y = 0;
+    V_menu_x = x;
+    V_menu_y = y;
+    if (V_menu_x + V_menu_w > V_width) V_menu_x = V_width - V_menu_w;
+    if (V_menu_y + V_menu_h > V_height) V_menu_y = V_height - V_menu_h;
+    if (V_menu_x < 0) V_menu_x = 0;
+    if (V_menu_y < 0) V_menu_y = 0;
 }
 
 static void draw_menu(void)
 {
     int i, y;
-    if (menu_count == 0) return;
-    fill(menu_x, menu_y, menu_w, menu_h, grey);
-    raised_border(menu_x, menu_y, menu_w, menu_h);
-    for (i = 0; i < menu_count; ++i) {
-        y = menu_y + MENU_PAD + i * MENU_ROW_H;
-        ink(menu_enabled(menu_items[i]) ? black : disabled_ink);
-        label(menu_x + 10, y + 15, menu_w - 20,
-              menu_label(menu_items[i]));
+    if (V_menu_count == 0) return;
+    fill(V_menu_x, V_menu_y, V_menu_w, V_menu_h, grey);
+    raised_border(V_menu_x, V_menu_y, V_menu_w, V_menu_h);
+    for (i = 0; i < V_menu_count; ++i) {
+        y = V_menu_y + MENU_PAD + i * MENU_ROW_H;
+        ink(menu_enabled(V_menu_items[i]) ? black : disabled_ink);
+        label(V_menu_x + 10, y + 15, V_menu_w - 20,
+              menu_label(V_menu_items[i]));
     }
-    menu_painted = 1;
+    V_menu_painted = 1;
 }
 
 static void menu_click(int x, int y, unsigned int mouse_button)
 {
     int row, action, eligible;
-    if (!menu_count) return;
+    if (!V_menu_count) return;
     if (mouse_button != Button1 ||
-        x < menu_x + MENU_PAD || x >= menu_x + menu_w - MENU_PAD ||
-        y < menu_y + MENU_PAD || y >= menu_y + menu_h - MENU_PAD) {
+        x < V_menu_x + MENU_PAD || x >= V_menu_x + V_menu_w - MENU_PAD ||
+        y < V_menu_y + MENU_PAD || y >= V_menu_y + V_menu_h - MENU_PAD) {
         dismiss_menu();
         return;
     }
     /* Never execute an item selected before its menu has been displayed. */
-    if (!menu_painted) return;
-    row = (y - menu_y - MENU_PAD) / MENU_ROW_H;
-    if (row < 0 || row >= menu_count) {
+    if (!V_menu_painted) return;
+    row = (y - V_menu_y - MENU_PAD) / MENU_ROW_H;
+    if (row < 0 || row >= V_menu_count) {
         dismiss_menu();
         return;
     }
-    action = menu_items[row];
+    action = V_menu_items[row];
     if (!menu_enabled(action)) return;
     if (action == MENU_RW) {
-        rw_pending = entries[chosen].usb_id;
-        sprintf(confirm_label, "Confirm RW for USB %d", rw_pending);
+        V_rw_pending = V_entries[V_chosen].usb_id;
+        sprintf(V_confirm_label, "Confirm RW for USB %d", V_rw_pending);
         /* Confirmation is deliberately in a DIFFERENT row from Mount RW.
          * A double-click on Mount RW will cancel, never confirm. */
-        menu_items[0] = MENU_CONFIRM_RW;
-        menu_items[1] = MENU_CANCEL;
-        menu_count = 2;
-        menu_h = 2 * MENU_PAD + menu_count * MENU_ROW_H;
-        menu_painted = 0;
-        sprintf(notice, "Mount USB %d read/write? Confirm or Cancel.", rw_pending);
+        V_menu_items[0] = MENU_CONFIRM_RW;
+        V_menu_items[1] = MENU_CANCEL;
+        V_menu_count = 2;
+        V_menu_h = 2 * MENU_PAD + V_menu_count * MENU_ROW_H;
+        V_menu_painted = 0;
+        sprintf(V_notice, "Mount USB %d read/write? Confirm or Cancel.", V_rw_pending);
         return;
     }
     eligible = menu_enabled(action);
@@ -928,11 +1332,15 @@ static void menu_click(int x, int y, unsigned int mouse_button)
     if (!eligible) return;
     switch (action) {
     case MENU_OPEN: open_chosen(); break;
+    case MENU_NEW_WINDOW: open_new(); break;
+    case MENU_COPY: copy_selected(); break;
+    case MENU_PASTE: paste_request(); break;
+    case MENU_FOLDER: folder_request(); break;
     case MENU_RO: usb_change(0, 0); break;
     case MENU_CONFIRM_RW: usb_change(0, 1); break;
     case MENU_UNMOUNT: usb_change(1, 0); break;
     case MENU_CANCEL:
-        strcpy(notice, "Read/write mount cancelled.");
+        strcpy(V_notice, "Read/write mount cancelled.");
         break;
     default: break;
     }
@@ -965,8 +1373,8 @@ static int drive_column(void)
 {
     int i, widest, n;
     widest = 110;
-    for (i = 0; i < count; ++i) {
-        n = (int)strlen(entries[i].name) * cell_width() + 47;
+    for (i = 0; i < V_count; ++i) {
+        n = (int)strlen(V_entries[i].name) * cell_width() + 47;
         if (n > widest) widest = n;
     }
     return widest;
@@ -981,23 +1389,23 @@ static void initial_geometry(int screen, int *x, int *y)
     max_h = screen_h - 95; /* leave space for title and bottom panel */
     if (max_w < 320) max_w = 320;
     if (max_h < 150) max_h = 150;
-    if (drive_mode) {
+    if (V_drive_mode) {
         longest = 0;
-        for (i = 0; i < count; ++i) {
-            n = (int)strlen(entries[i].detail) * cell_width();
+        for (i = 0; i < V_count; ++i) {
+            n = (int)strlen(V_entries[i].detail) * cell_width();
             if (n > longest) longest = n;
         }
-        width = drive_column() + longest + BAR_W + 12;
-        wanted = (int)strlen(path) * cell_width() + 20;
-        if (width < wanted) width = wanted;
-        if (width < 420) width = 420;
-        n = count;
+        V_width = drive_column() + longest + BAR_W + 12;
+        wanted = (int)strlen(V_path) * cell_width() + 20;
+        if (V_width < wanted) V_width = wanted;
+        if (V_width < 420) V_width = 420;
+        n = V_count;
         if (n < 3) n = 3;
-        height = LIST_Y + n * ROW_H + FOOT_H;
+        V_height = LIST_Y + n * ROW_H + FOOT_H;
     }
-    if (width > max_w) width = max_w;
-    if (height > max_h) height = max_h;
-    *x = screen_w - width - 30;
+    if (V_width > max_w) V_width = max_w;
+    if (V_height > max_h) V_height = max_h;
+    *x = screen_w - V_width - 30;
     if (*x < 0) *x = 0;
     *y = 30;
 }
@@ -1008,40 +1416,40 @@ static void redraw(void)
     char footer[200];
 
     n = rows();
-    barx = width - BAR_W;
+    barx = V_width - BAR_W;
     barh = n * ROW_H;
     /* Paint disjoint backgrounds instead of clearing the entire window. */
-    fill(0, 0, width, LIST_Y, grey);
+    fill(0, 0, V_width, LIST_Y, grey);
     fill(barx, LIST_Y, BAR_W, barh, grey);
-    fill(0, LIST_Y + barh, width, height - LIST_Y - barh, grey);
+    fill(0, LIST_Y + barh, V_width, V_height - LIST_Y - barh, grey);
     button(6, 50, "Up");
     button(63, 80, "Refresh");
     button(150, 70, "Drives");
     ink(black);
-    line(0, TOOL_H, width, TOOL_H);
-    label(8, 48, width - 16, path);
+    line(0, TOOL_H, V_width, TOOL_H);
+    label(8, 48, V_width - 16, V_path);
 
     fill(0, LIST_Y, barx, barh, white);
-    split = drive_mode ? drive_column() : 0;
+    split = V_drive_mode ? drive_column() : 0;
     if (split > barx / 2) split = barx / 2;
-    for (i = 0; i < n && first + i < count; ++i) {
+    for (i = 0; i < n && V_first + i < V_count; ++i) {
         y = LIST_Y + i * ROW_H;
-        if (first + i == chosen)
+        if (V_first + i == V_chosen)
             fill(1, y, barx - 2, ROW_H, selected);
-        if (drive_mode) {
+        if (V_drive_mode) {
             ink(black);
             frame(9, y + 5, 17, 12);
             line(12, y + 13, 22, y + 13);
-            if (!entries[first+i].directory)
+            if (!V_entries[V_first+i].directory)
                 line(18, y + 7, 18, y + 15);
-            label(33, y + 15, split - 39, entries[first + i].name);
-            label(split, y + 15, barx - split - 6, entries[first + i].detail);
+            label(33, y + 15, split - 39, V_entries[V_first + i].name);
+            label(split, y + 15, barx - split - 6, V_entries[V_first + i].detail);
         } else {
-            small_icon(9, y + 3, entries[first + i].directory);
-            label(33, y + 15, barx - 40, entries[first + i].name);
+            small_icon(9, y + 3, V_entries[V_first + i].directory);
+            label(33, y + 15, barx - 40, V_entries[V_first + i].name);
         }
     }
-    if (count == 0) {
+    if (V_count == 0) {
         ink(black);
         label(10, LIST_Y + 16, barx - 20, "(no entries)");
     }
@@ -1049,235 +1457,266 @@ static void redraw(void)
     frame(0, LIST_Y, barx, barh);
     frame(barx, LIST_Y, BAR_W, barh);
     /* Scroll bar with arrow buttons and proportional thumb. */
-    line(barx, LIST_Y + 18, width, LIST_Y + 18);
-    line(barx, LIST_Y + barh - 18, width, LIST_Y + barh - 18);
+    line(barx, LIST_Y + 18, V_width, LIST_Y + 18);
+    line(barx, LIST_Y + barh - 18, V_width, LIST_Y + barh - 18);
     label(barx + 5, LIST_Y + 13, BAR_W - 5, "^");
     label(barx + 5, LIST_Y + barh - 5, BAR_W - 5, "v");
     track = barh - 36;
     if (track > 0) {
-        thumb = count > n ? (int)(((long)track * n) / count) : track;
+        thumb = V_count > n ? (int)(((long)track * n) / V_count) : track;
         if (thumb < 10) thumb = 10;
         if (thumb > track) thumb = track;
-        pos = max_first() ? (int)(((long)(track - thumb) * first)
+        pos = max_first() ? (int)(((long)(track - thumb) * V_first)
                                   / max_first()) : 0;
         fill(barx + 2, LIST_Y + 18 + pos, BAR_W - 4, thumb, white);
         ink(black);
         frame(barx + 2, LIST_Y + 18 + pos, BAR_W - 4, thumb);
     }
-    if (notice[0]) {
-        sprintf(footer, "%s", notice);
-    } else if (count == 0) {
-        strcpy(footer, drive_mode ? "0 drives" : "0 items");
+    if (V_notice[0]) {
+        sprintf(footer, "%s", V_notice);
+    } else if (V_count == 0) {
+        strcpy(footer, V_drive_mode ? "0 drives" : "0 items");
     } else {
-        i = first + n;
-        if (i > count) i = count;
-        if (drive_mode)
+        i = V_first + n;
+        if (i > V_count) i = V_count;
+        if (V_drive_mode)
             sprintf(footer, "%d mounted, %d unmounted USB  |  %d-%d",
-                    mount_count, count-mount_count, first+1, i);
+                    V_mount_count, V_count-V_mount_count, V_first+1, i);
         else
-            sprintf(footer, "%d items  |  Showing %d-%d", count, first+1, i);
+            sprintf(footer, "%d items  |  Showing %d-%d", V_count, V_first+1, i);
     }
     ink(black);
-    label(8, height - 9, width - 16, footer);
+    label(8, V_height - 9, V_width - 16, footer);
     draw_menu();
+    draw_prompt();
     XFlush(dpy);
 }
 
 static void select_row(int i, int reveal)
 {
-    if (count == 0) return;
+    if (V_count == 0) return;
     if (i < 0) i = 0;
-    if (i >= count) i = count - 1;
-    chosen = i;
-    rw_pending = -1;
-    notice[0] = '\0';
-    if (reveal && chosen < first) scroll_to(chosen);
-    if (reveal && chosen >= first + rows())
-        scroll_to(chosen - rows() + 1);
+    if (i >= V_count) i = V_count - 1;
+    V_chosen = i;
+    V_rw_pending = -1;
+    V_notice[0] = '\0';
+    if (reveal && V_chosen < V_first) scroll_to(V_chosen);
+    if (reveal && V_chosen >= V_first + rows())
+        scroll_to(V_chosen - rows() + 1);
 }
 
+static int new_view(const char *dir, int drives)
+{
+    View *saved, *v;
+    XSizeHints hints;
+    int screen, x, y;
+    char *args[2];
+    args[0] = "driveview"; args[1] = NULL;
+    saved = active;
+    v = (View *)calloc(1, sizeof(View));
+    if (v == NULL) return 0;
+    active = v;
+    V_width = 620; V_height = 405;
+    V_chosen = V_last_click = V_rw_pending = V_menu_target = -1;
+    if (!drives) {
+        if (!canonical_dir(dir, v->directory, &v->dir_identity)) {
+            free(v); active = saved; return 0;
+        }
+        v->dir_valid = 1;
+    }
+    screen = DefaultScreen(dpy);
+    V_win = XCreateSimpleWindow(dpy, RootWindow(dpy, screen),
+                              60, 60, V_width, V_height, 1, black, white);
+    if (drives) read_mounts(); else read_directory();
+    initial_geometry(screen, &x, &y);
+    if (saved) { x -= 40; y += 40; if (x < 0) x = 0; }
+    XMoveResizeWindow(dpy, V_win, x, y, (unsigned int)V_width,
+                      (unsigned int)V_height);
+    memset(&hints, 0, sizeof(hints));
+    hints.flags = PMinSize | USPosition | PSize;
+    hints.x = x; hints.y = y;
+    hints.width = V_width; hints.height = V_height;
+    hints.min_width = 320; hints.min_height = 150;
+    XSetStandardProperties(dpy, V_win,
+        drives ? "DriveView 0.6 - Drives" : "DriveView 0.6",
+        "DriveView", None, args, 1, &hints);
+    XSetWMProtocols(dpy, V_win, &wm_delete, 1);
+    XSelectInput(dpy, V_win, ExposureMask | StructureNotifyMask |
+        ButtonPressMask | KeyPressMask | LeaveWindowMask | FocusChangeMask);
+    v->next = views; views = v; V_dirty = 1;
+    XMapWindow(dpy, V_win);
+    active = saved;
+    return 1;
+}
+static void close_view(View *v)
+{
+    View **p;
+    for (p = &views; *p && *p != v; p = &(*p)->next) ;
+    if (*p) *p = v->next;
+    free_entries(v->v_entries, v->v_count);
+    if (v->v_win != None) XDestroyWindow(dpy, v->v_win);
+    free(v); active = NULL;
+}
 int main(int argc, char **argv)
 {
     XEvent event;
-    XSizeHints hints;
     KeySym key;
-    int screen, x, y, i, done, barh, rel, dirty;
-    const char *start;
-
-    if (argc > 2) {
-        fprintf(stderr, "Usage: %s [directory]\n", argv[0]);
-        return 1;
-    }
-    start = argc == 2 ? argv[1] : ".";
-    if (chdir(start) != 0) {
-        perror(start);
-        return 1;
+    int screen, x, y, i, done, barh, rel;
+    char start[PATH_LEN];
+    struct stat st;
+    if (argc > 2) { fprintf(stderr, "Usage: %s [directory]\n", argv[0]); return 1; }
+    if (!canonical_dir(argc == 2 ? argv[1] : ".", start, &st)) {
+        perror("DriveView directory"); return 1;
     }
     dpy = XOpenDisplay(NULL);
-    if (dpy == NULL) {
-        fprintf(stderr, "DriveView: cannot open X display. Check DISPLAY.\n");
-        return 1;
-    }
+    if (!dpy) { fprintf(stderr,"DriveView: cannot open X display. Check DISPLAY.\n"); return 1; }
     screen = DefaultScreen(dpy);
-    black = BlackPixel(dpy, screen);
-    white = WhitePixel(dpy, screen);
-    grey = color("gray85", white);
-    selected = color("LightSteelBlue", grey);
-    disabled_ink = color("gray50", black);
-    bevel_dark = color("gray40", black);
-    win = XCreateSimpleWindow(dpy, RootWindow(dpy, screen),
-                              60, 60, width, height, 1, black, white);
-    gc = XCreateGC(dpy, win, 0, NULL);
+    black = BlackPixel(dpy, screen); white = WhitePixel(dpy, screen);
+    grey = color("gray85", white); selected = color("LightSteelBlue", grey);
+    disabled_ink = color("gray50", black); bevel_dark = color("gray40", black);
+    gc = XCreateGC(dpy, RootWindow(dpy, screen), 0, NULL);
     font = XLoadQueryFont(dpy, "fixed");
-    if (font == NULL) {
-        fprintf(stderr, "DriveView: X11 fixed font is unavailable.\n");
-        XFreeGC(dpy, gc);
-        XDestroyWindow(dpy, win);
-        XCloseDisplay(dpy);
-        return 1;
-    }
+    if (!font) { fprintf(stderr,"DriveView: fixed font unavailable.\n"); XFreeGC(dpy,gc); XCloseDisplay(dpy); return 1; }
     XSetFont(dpy, gc, font->fid);
-    if (argc == 2) read_directory();
-    else read_mounts();
-    initial_geometry(screen, &x, &y);
-    XMoveResizeWindow(dpy, win, x, y, (unsigned int)width,
-                      (unsigned int)height);
-    memset(&hints, 0, sizeof(hints));
-    hints.flags = PMinSize | USPosition | PSize;
-    hints.x = x;
-    hints.y = y;
-    hints.width = width;
-    hints.height = height;
-    hints.min_width = 320;
-    hints.min_height = 150;
-    XSetStandardProperties(dpy, win,
-                           drive_mode ? "DriveView 0.5.1 - Drives" : "DriveView 0.5.1",
-                           "DriveView", None, argv, argc, &hints);
     wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
-    XSetWMProtocols(dpy, win, &wm_delete, 1);
-    XSelectInput(dpy, win, ExposureMask | StructureNotifyMask |
-                          ButtonPressMask | KeyPressMask |
-                          LeaveWindowMask | FocusChangeMask);
-    XMapWindow(dpy, win);
-
-    done = 0;
-    dirty = 0;
-    while (!done) {
+    if (!new_view(start, argc == 1)) {
+        XFreeFont(dpy,font); XFreeGC(dpy,gc); XCloseDisplay(dpy); return 1;
+    }
+    while (views != NULL) {
         XNextEvent(dpy, &event);
+        for (active = views; active != NULL; active = active->next)
+            if (V_win == event.xany.window) break;
+        if (active == NULL) continue;
+        done = 0;
         switch (event.type) {
         case Expose:
-            dirty = 1;
+            V_dirty = 1;
             break;
         case ConfigureNotify:
-            if (width != event.xconfigure.width ||
-                height != event.xconfigure.height) {
-                if (menu_count) dismiss_menu();
-                width = event.xconfigure.width;
-                height = event.xconfigure.height;
-                scroll_to(first);
-                dirty = 1;
+            if (V_width != event.xconfigure.width ||
+                V_height != event.xconfigure.height) {
+                if (V_menu_count) dismiss_menu();
+                active->prompt_painted = 0;
+                V_width = event.xconfigure.width;
+                V_height = event.xconfigure.height;
+                scroll_to(V_first);
+                V_dirty = 1;
             }
             break;
         case ClientMessage:
-            if ((Atom)event.xclient.data.l[0] == wm_delete)
+            if (event.xclient.format == 32 && (Atom)event.xclient.data.l[0] == wm_delete)
                 done = 1;
             break;
         case DestroyNotify:
             done = 1;
-            win = None;
+            V_win = None;
             break;
         case LeaveNotify:
         case FocusOut:
-            if (menu_count) {
+            if (V_menu_count) {
                 dismiss_menu();
-                dirty = 1;
+                V_dirty = 1;
             }
             break;
         case ButtonPress:
+            input_time = event.xbutton.time;
             x = event.xbutton.x;
             y = event.xbutton.y;
-            if (menu_count) {
+            if (active->prompt) {
+                prompt_click(x,y,event.xbutton.button); V_dirty = 1; break;
+            }
+            if (V_menu_count) {
                 /* Consume dismissal clicks; don't trigger obscured controls. */
                 menu_click(x, y, event.xbutton.button);
-                dirty = 1;
+                V_dirty = 1;
                 break;
             }
             if (event.xbutton.button == Button3) {
-                if (x >= 0 && x < width - BAR_W &&
+                if (x >= 0 && x < V_width - BAR_W &&
                     y >= LIST_Y && y < LIST_Y + rows()*ROW_H) {
-                    i = first + (y - LIST_Y)/ROW_H;
-                    if (i >= 0 && i < count) {
-                        select_row(i, 0);
-                        show_menu(x, y);
-                        dirty = 1;
-                    }
+                    i = V_first + (y - LIST_Y)/ROW_H;
+                    if (i >= 0 && i < V_count) select_row(i, 0);
+                    else V_chosen = -1;
+                    show_menu(x, y);
+                    V_dirty = 1;
+                } else if (!V_drive_mode && y >= LIST_Y && y < V_height) {
+                    V_chosen = -1; show_menu(x,y); V_dirty = 1;
                 }
                 break;
             }
-            if (event.xbutton.button == 4) scroll_to(first - 3);
-            else if (event.xbutton.button == 5) scroll_to(first + 3);
+            if (event.xbutton.button == 4) scroll_to(V_first - 3);
+            else if (event.xbutton.button == 5) scroll_to(V_first + 3);
             else if (event.xbutton.button == Button1) {
                 if (y >= 5 && y < 27) {
-                    last_click = -1;
+                    V_last_click = -1;
                     if (x >= 6 && x < 56) up_directory();
                     else if (x >= 63 && x < 143) refresh_view();
                     else if (x >= 150 && x < 220) show_drives();
                 } else if (y >= LIST_Y && y < LIST_Y + rows()*ROW_H) {
-                    if (x >= width - BAR_W) {
+                    if (x >= V_width - BAR_W) {
                         barh = rows()*ROW_H;
                         rel = y - LIST_Y;
-                        if (rel < 18) scroll_to(first - 1);
-                        else if (rel >= barh - 18) scroll_to(first + 1);
+                        if (rel < 18) scroll_to(V_first - 1);
+                        else if (rel >= barh - 18) scroll_to(V_first + 1);
                         else if (barh > 36)
                             scroll_to((int)(((long)(rel - 18)*max_first())
                                               / (barh - 36)));
                     } else {
-                        i = first + (y - LIST_Y)/ROW_H;
-                        if (i < count) {
+                        i = V_first + (y - LIST_Y)/ROW_H;
+                        if (i >= 0 && i < V_count) {
                             select_row(i, 0);
-                            if (last_click == i &&
-                                event.xbutton.time - last_time <= 500) {
-                                last_click = -1;
+                            if (V_last_click == i &&
+                                event.xbutton.time - V_last_time <= 500) {
+                                V_last_click = -1;
                                 open_chosen();
                             } else {
-                                last_click = i;
-                                last_time = event.xbutton.time;
+                                V_last_click = i;
+                                V_last_time = event.xbutton.time;
                             }
                         }
                     }
                 }
             }
-            dirty = 1;
+            V_dirty = 1;
             break;
         case KeyPress:
+            input_time = event.xkey.time;
             key = XLookupKeysym(&event.xkey, 0);
-            if (menu_count) {
+            if (active->prompt) {
+                prompt_key(&event.xkey); V_dirty = 1; break;
+            }
+            if (V_menu_count) {
                 dismiss_menu();
-                dirty = 1;
+                V_dirty = 1;
                 break;
             }
-            last_click = -1;
-            if (key == XK_Up) select_row(chosen < 0 ? 0 : chosen-1, 1);
-            else if (key == XK_Down) select_row(chosen+1, 1);
-            else if (key == XK_Prior) scroll_to(first - rows());
-            else if (key == XK_Next) scroll_to(first + rows());
+            if (event.xkey.state & ControlMask) {
+                if (key == XK_c) copy_selected();
+                else if (key == XK_v) paste_request();
+                else if (key == XK_n) folder_request();
+                V_dirty = 1; break;
+            }
+            V_last_click = -1;
+            if (key == XK_Up) select_row(V_chosen < 0 ? 0 : V_chosen-1, 1);
+            else if (key == XK_Down) select_row(V_chosen+1, 1);
+            else if (key == XK_Prior) scroll_to(V_first - rows());
+            else if (key == XK_Next) scroll_to(V_first + rows());
             else if (key == XK_Return) open_chosen();
             else if (key == XK_BackSpace) up_directory();
             else if (key == XK_F5) refresh_view();
             else if (key == XK_Escape) done = 1;
-            dirty = 1;
+            V_dirty = 1;
             break;
         }
-        /* Paint once after pending events, not once per resize event. */
-        if (!done && dirty && XPending(dpy) == 0) {
-            redraw();
-            dirty = 0;
+        if (done) close_view(active);
+        if (XPending(dpy) == 0) {
+            for (active = views; active != NULL; active = active->next) {
+                if (V_dirty) { redraw(); V_dirty = 0; }
+            }
         }
     }
-    free_entries(entries, count);
     XFreeFont(dpy, font);
     XFreeGC(dpy, gc);
-    if (win != None) XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
     return 0;
 }
