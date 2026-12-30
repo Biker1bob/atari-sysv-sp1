@@ -1,5 +1,5 @@
 /*
- * DriveView 0.6 - small X11 directory browser for Atari ASV.
+ * DriveView 0.6.1 - small X11 directory browser for Atari ASV.
  * ANSI C (C89), Xlib only. No additional graphical toolkit required.
  * Usage: driveview [directory]
  * Default: list mounted filesystems and detected unmounted USB disks.
@@ -348,7 +348,7 @@ static void read_directory(void)
     if (err) {
         sprintf(V_notice, "Directory read: %.110s", strerror(err));
     }
-    XStoreName(dpy, V_win, "DriveView 0.6");
+    XStoreName(dpy, V_win, "DriveView 0.6.1");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -566,7 +566,7 @@ static void read_mounts(void)
     else if (skipped) sprintf(V_notice, "%d malformed mount entries skipped", skipped);
     else if (usb_status == 1) strcpy(V_notice, "USB discovery requires root");
     else if (usb_status < 0) strcpy(V_notice, "USB status unavailable");
-    XStoreName(dpy, V_win, "DriveView 0.6 - Drives");
+    XStoreName(dpy, V_win, "DriveView 0.6.1 - Drives");
     XSetIconName(dpy, V_win, "DriveView");
 }
 
@@ -1402,6 +1402,24 @@ static void initial_geometry(int screen, int *x, int *y)
         n = V_count;
         if (n < 3) n = 3;
         V_height = LIST_Y + n * ROW_H + FOOT_H;
+    } else {
+        /* Start directory windows compact. Fit short names and lists,
+         * but cap long listings so two windows can sit side by side.
+         * This runs only at creation, not on directory navigation. */
+        longest = 0;
+        for (i = 0; i < V_count; ++i) {
+            n = (int)strlen(V_entries[i].name) * cell_width();
+            if (n > longest) longest = n;
+        }
+        V_width = longest + BAR_W + 48;
+        wanted = (int)strlen(V_path) * cell_width() + 24;
+        if (V_width < wanted) V_width = wanted;
+        if (V_width < 420) V_width = 420;
+        if (V_width > 480) V_width = 480;
+        n = V_count;
+        if (n < 5) n = 5;
+        if (n > 8) n = 8;
+        V_height = LIST_Y + n * ROW_H + FOOT_H;
     }
     if (V_width > max_w) V_width = max_w;
     if (V_height > max_h) V_height = max_h;
@@ -1538,7 +1556,7 @@ static int new_view(const char *dir, int drives)
     hints.width = V_width; hints.height = V_height;
     hints.min_width = 320; hints.min_height = 150;
     XSetStandardProperties(dpy, V_win,
-        drives ? "DriveView 0.6 - Drives" : "DriveView 0.6",
+        drives ? "DriveView 0.6.1 - Drives" : "DriveView 0.6.1",
         "DriveView", None, args, 1, &hints);
     XSetWMProtocols(dpy, V_win, &wm_delete, 1);
     XSelectInput(dpy, V_win, ExposureMask | StructureNotifyMask |
